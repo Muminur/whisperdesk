@@ -182,9 +182,10 @@ jobs:
       - name: Check formatting
         run: npx prettier --check .
 
+  # A dry run of the release build: the same bundles, signed the same way, with nothing
+  # uploaded. Without it, bundling and signing would first run on a release tag.
   build:
-    name: Build macOS App
-    runs-on: macos-latest
+    name: Build macOS App (${{ matrix.label }})
     needs: [rust-checks, frontend-checks]
     # Pull requests and pushes to master or develop only: macOS runners are scarce.
     # A called workflow sees its caller's event, so a release (a tag push) matches
@@ -193,13 +194,32 @@ jobs:
       github.event_name == 'pull_request' ||
       (github.event_name == 'push' &&
       (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/develop'))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Apple Silicon
+            runner: macos-latest
+            target: aarch64-apple-darwin
+          # An Intel runner: ct2rs picks CTranslate2's architecture from the machine it
+          # builds on, and whisper.cpp drops its SIMD code when cross-compiling.
+          - label: Intel
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
     # A release build with LTO; a cold cache compiles the native libraries again.
-    timeout-minutes: 120
+    timeout-minutes: 150
+    env:
+      # Colour codes would end up in the annotation of a failed build.
+      CARGO_TERM_COLOR: never
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Cache cargo
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -208,9 +228,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             src-tauri/target
-          key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
+          # "ggml-portable" stands for GGML_NATIVE=OFF below. A restored target directory
+          # keeps the library it has when that value changes, so change both together.
+          key: ${{ runner.os }}-cargo-build-ggml-portable-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-build-
+            ${{ runner.os }}-cargo-build-ggml-portable-${{ matrix.target }}-
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -226,12 +248,52 @@ jobs:
           CLANG_RT_DIR=$(xcrun clang -print-runtime-dir)
           echo "RUSTFLAGS=-C link-arg=-L${CLANG_RT_DIR} -C link-arg=-lclang_rt.osx" >> "$GITHUB_ENV"
 
-      # No updater signing key here: --no-bundle creates no updater artifacts, so
-      # nothing is signed. Only the release workflow gets the key.
-      - name: Build Tauri app
-        run: npx tauri build --no-bundle
+      # The updater archive must be signed, or the build fails. Any key will do here:
+      # only the release workflow gets the real one, so this also works on forks.
+      - name: Create a throwaway updater key
+        run: npx tauri signer generate --ci -w "$RUNNER_TEMP/dry-run.key"
+
+      - name: Build the app, DMG and updater archive
+        id: bundle
+        # Names bash, which turns on pipefail: tee would hide a failed build.
+        shell: bash
+        # Below the job's limit, so that a hung build still gets reported.
+        timeout-minutes: 130
+        run: npx tauri build --target "$TARGET" 2>&1 | tee "$RUNNER_TEMP/build.log"
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
+          # Without this, whisper.cpp is compiled for the runner's own CPU and can crash
+          # on an older Mac. whisper-rs-sys hands GGML_* variables to CMake.
+          GGML_NATIVE: "OFF"
+          # Ad-hoc, as in a release without an Apple certificate.
+          APPLE_SIGNING_IDENTITY: "-"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ runner.temp }}/dry-run.key
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          # tauri-action sets this, so the release makes its DMG this way too.
+          TAURI_BUNDLER_DMG_IGNORE_CI: "true"
+
+      # Reading a job log needs a sign-in; reading an annotation does not. GitHub cuts
+      # an annotation at 4096 characters, so the end of the log gets what is left.
+      - name: Report the build failure
+        if: failure() && steps.bundle.outcome == 'failure'
+        shell: bash
+        env:
+          LC_ALL: C
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          errors=$(grep -nE '^error|[Ee]rror:|ERROR|panicked|failed' "$log" | cut -c 1-240 | tail -n 12 | tail -c 1500 || true)
+          report=$(printf 'tauri build failed for %s. Matching lines:\n%s\n\nEnd of the log:\n%s' \
+            "$TARGET" "$errors" "$(tail -n 30 "$log" | cut -c 1-240 | tail -c 2200)")
+          # An annotation is one line; these escapes stand for its line breaks.
+          printf '%s\n' "$report" | awk '
+            BEGIN { printf "::error::" }
+            { gsub(/%/, "%25"); gsub(/\r/, "%0D"); printf "%s%s", (NR > 1 ? "%0A" : ""), $0 }
+            END { print "" }'
+
+      # The updater key is not compared here: the throwaway one is bound to differ.
+      - name: Verify the bundle and start the app
+        timeout-minutes: 10
+        run: bash .github/scripts/verify-macos-bundle.sh "$TARGET" --smoke-test
 
   # The specs drive the Vite dev server in a browser, with the Tauri backend stood
   # in for, so they need no app build.

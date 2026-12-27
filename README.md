@@ -549,21 +549,23 @@ PDF export uses a built-in font that covers only the Windows-1252 character set.
 
 **CI** (`.github/workflows/ci.yml`) runs on pushes to `master` and `develop`, on pull requests to `master` and `develop`, and as part of every release:
 
-| Job                   | Runner           | Runs                                                                                                             |
-| --------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------- |
-| Rust Checks           | `macos-latest`   | `cargo fmt --check`, Clippy (warnings fail), `cargo test --lib`                                                  |
-| Rust Checks (Windows) | `windows-latest` | Clippy and `cargo test --lib`                                                                                    |
-| Minimum Rust Version  | `ubuntu-latest`  | Fails if a locked dependency declares a newer Rust than the `rust-version` in `src-tauri/Cargo.toml`             |
-| Frontend Checks       | `ubuntu-latest`  | `tsc --noEmit`, Vitest, ESLint, Prettier                                                                         |
-| Playwright E2E        | `ubuntu-24.04`   | The `e2e/` specs in Chromium                                                                                     |
-| Updater Worker        | `ubuntu-latest`  | Type check and tests of `workers/updater`                                                                        |
-| Build macOS App       | `macos-latest`   | `tauri build --no-bundle`, only for pull requests and pushes to `master`/`develop`, after Rust + frontend checks |
+| Job                   | Runner                           | Runs                                                                                                                                                                         |
+| --------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Rust Checks           | `macos-latest`                   | `cargo fmt --check`, Clippy (warnings fail), `cargo test --lib`                                                                                                              |
+| Rust Checks (Windows) | `windows-latest`                 | Clippy and `cargo test --lib`                                                                                                                                                |
+| Minimum Rust Version  | `ubuntu-latest`                  | Fails if a locked dependency declares a newer Rust than the `rust-version` in `src-tauri/Cargo.toml`                                                                         |
+| Frontend Checks       | `ubuntu-latest`                  | `tsc --noEmit`, Vitest, ESLint, Prettier                                                                                                                                     |
+| Playwright E2E        | `ubuntu-24.04`                   | The `e2e/` specs in Chromium                                                                                                                                                 |
+| Updater Worker        | `ubuntu-latest`                  | Type check and tests of `workers/updater`                                                                                                                                    |
+| Build macOS App       | `macos-latest`, `macos-15-intel` | Dry run of the release build on both kinds of Mac: bundles, checks and starts the app; only for pull requests and pushes to `master`/`develop`, after Rust + frontend checks |
 
 **Release** (`.github/workflows/release.yml`) runs on every `v*` tag. It checks that the tag matches the version in `package.json`, `tauri.conf.json`, and `Cargo.toml`, then runs the CI checks. Only if they pass does it build and upload a draft release, which it publishes once the expected installers, updater bundles, and signature files are all there:
 
 - macOS Apple Silicon: `WhisperDesk_*_aarch64.dmg`
 - macOS Intel: `WhisperDesk_*_x64.dmg`
 - Windows x64: `WhisperDesk_*_x64-setup.exe` + `WhisperDesk_*_x64_en-US.msi`
+
+The macOS apps get an ad-hoc signature and are not notarized, unless the repository has the Apple signing secrets.
 
 **Auto-update:** a Cloudflare Worker at `whisperdesk-updater.whisperdesk.workers.dev` proxies GitHub Releases to serve Tauri-compatible update manifests.
 
