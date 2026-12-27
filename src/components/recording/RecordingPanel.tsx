@@ -137,7 +137,9 @@ export function RecordingPanel() {
     <div className="flex flex-col h-full">
       <div className="flex-none bg-background border-b border-border px-6 py-4 pt-10">
         <h1 className="text-lg font-semibold">{t("recording.title")}</h1>
-        <p className="text-sm text-muted-foreground mt-1">{t("recording.subtitle")}</p>
+        <p className="text-sm text-muted-foreground mt-1">
+          {t(systemAudioAvailable === true ? "recording.subtitle" : "recording.subtitle_mic_only")}
+        </p>
       </div>
 
       <div className="flex-1 px-6 py-6 space-y-6 max-w-lg">

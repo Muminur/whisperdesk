@@ -53,6 +53,7 @@
     "device_not_connected": "{{device}} (niet aangesloten)",
     "title": "Opname",
     "subtitle": "Neem geluid op van de microfoon of het systeem",
+    "subtitle_mic_only": "Neem geluid op van de microfoon",
     "audio_source": "Audiobron",
     "source_system": "Systeem",
     "source_both": "Beide",

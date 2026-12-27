@@ -53,6 +53,7 @@
     "device_not_connected": "{{device}} (not connected)",
     "title": "Recording",
     "subtitle": "Capture audio from microphone or system audio",
+    "subtitle_mic_only": "Capture audio from your microphone",
     "audio_source": "Audio Source",
     "source_system": "System",
     "source_both": "Both",

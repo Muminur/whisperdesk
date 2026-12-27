@@ -53,6 +53,7 @@
     "device_not_connected": "{{device}} (nicht angeschlossen)",
     "title": "Aufnahme",
     "subtitle": "Ton vom Mikrofon oder vom System aufnehmen",
+    "subtitle_mic_only": "Ton vom Mikrofon aufnehmen",
     "audio_source": "Audioquelle",
     "source_system": "System",
     "source_both": "Beide",

@@ -64,7 +64,10 @@ describe("RecordingPanel", () => {
     });
 
     expect(screen.getByText("Recording")).toBeInTheDocument();
-    expect(screen.getByText(/Capture audio from microphone or system audio/)).toBeInTheDocument();
+    // This backend answers that it cannot capture system audio.
+    await screen.findByText(/System and combined audio capture are unavailable/);
+    expect(screen.getByText("Capture audio from your microphone")).toBeInTheDocument();
+    expect(screen.queryByText(/microphone or system audio/)).not.toBeInTheDocument();
   });
 
   it("renders audio source buttons", async () => {
@@ -105,6 +108,46 @@ describe("RecordingPanel", () => {
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "System" })).toBeEnabled();
       expect(screen.getByRole("button", { name: "Both" })).toBeEnabled();
+    });
+  });
+
+  describe("subtitle", () => {
+    const micOnly = "Capture audio from your microphone";
+    const withSystemAudio = "Capture audio from microphone or system audio";
+
+    /** Answer the system audio question with `reply`; the rest as usual. */
+    async function renderAnswering(reply: () => Promise<boolean>) {
+      mockInvoke.mockImplementation((cmd: string) => {
+        if (cmd === "is_system_audio_available") return reply();
+        if (cmd === "get_audio_devices") return Promise.resolve([]);
+        return Promise.resolve();
+      });
+      await act(async () => {
+        renderPanel();
+      });
+    }
+
+    it("names system audio once the backend confirms it", async () => {
+      await renderAnswering(() => Promise.resolve(true));
+
+      await waitFor(() => expect(screen.getByText(withSystemAudio)).toBeInTheDocument());
+      expect(screen.queryByText(micOnly)).not.toBeInTheDocument();
+    });
+
+    it("names only the microphone while the backend has not answered", async () => {
+      await renderAnswering(() => new Promise(() => {}));
+
+      expect(screen.getByText(micOnly)).toBeInTheDocument();
+      expect(screen.queryByText(withSystemAudio)).not.toBeInTheDocument();
+    });
+
+    it("names only the microphone when the backend cannot answer", async () => {
+      await renderAnswering(() => Promise.reject("command not found"));
+
+      // The note under the sources shows the failure was taken as "no".
+      await screen.findByText(/System and combined audio capture are unavailable/);
+      expect(screen.getByText(micOnly)).toBeInTheDocument();
+      expect(screen.queryByText(withSystemAudio)).not.toBeInTheDocument();
     });
   });
 
