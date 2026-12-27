@@ -5,9 +5,15 @@ on:
     tags:
       - "v*"
 
-# Read-only by default: only the two jobs that write the release get more.
+# Read-only by default: only the three jobs that write the release get more.
 permissions:
   contents: read
+
+# Two runs for one tag would write to the same draft. The later one waits, because
+# cancelling a run halfway leaves a draft with some of its files.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   validate:
@@ -46,12 +52,63 @@ jobs:
     permissions:
       contents: read
 
-  release:
+  # One job creates the draft. Left to the matrix, two builds that finish together
+  # could each find no release and create one.
+  draft:
     needs: [validate, checks]
     # Explicit results instead of the implicit success(): ci.yml skips a job when
     # called from here, and a skip higher up a needs chain can skip the jobs below
     # it. These conditions look only at the jobs they name.
     if: ${{ !cancelled() && needs.validate.result == 'success' && needs.checks.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - name: Find or create the draft release
+        id: draft
+        shell: bash
+        run: |
+          # Listed, because looking a release up by its tag does not find drafts. A failed
+          # request ends the step instead of passing for "there is none".
+          found=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | \"\(.id) \(.draft)\"")
+          if [[ -z "$found" ]]; then
+            id=$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$GITHUB_REF_NAME" -f name="WhisperDesk $GITHUB_REF_NAME" \
+              -f body="$RELEASE_BODY" -F draft=true --jq .id)
+            echo "Created draft release $id."
+          elif [[ "$found" == *$'\n'* ]]; then
+            echo "::error::$GITHUB_REF_NAME has more than one release. Delete the extra drafts, then run this again."
+            exit 1
+          elif [[ "$found" == *" true" ]]; then
+            id="${found% true}"
+            echo "Using the existing draft release $id."
+          else
+            echo "::error::$GITHUB_REF_NAME is already published. Its files are not replaced: release a new version."
+            exit 1
+          fi
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_BODY: |
+            ## WhisperDesk ${{ github.ref_name }}
+
+            See the [commits](https://github.com/${{ github.repository }}/commits/${{ github.ref_name }}) for details.
+
+            ### Downloads
+            - **macOS Apple Silicon**: `WhisperDesk_*_aarch64.dmg`
+            - **macOS Intel**: `WhisperDesk_*_x64.dmg`
+            - **Windows**: `WhisperDesk_*_x64-setup.exe`
+
+  release:
+    needs: [validate, checks, draft]
+    # As for draft: only the results of the jobs named here count.
+    if: >-
+      ${{ !cancelled() && needs.validate.result == 'success' &&
+      needs.checks.result == 'success' && needs.draft.result == 'success' }}
     permissions:
       contents: write
     strategy:
@@ -66,15 +123,28 @@ jobs:
           - platform: windows-latest
             args: ""
             rust_target: ""
-          # macOS Intel (x86_64) — cross-compiled on ARM runner
-          - platform: macos-latest
+          # macOS Intel (x86_64), on an Intel runner: ct2rs picks CTranslate2's
+          # architecture from the machine it builds on, and whisper.cpp drops its SIMD
+          # code when cross-compiling.
+          - platform: macos-15-intel
             args: "--target x86_64-apple-darwin"
             rust_target: x86_64-apple-darwin
 
     runs-on: ${{ matrix.platform }}
     # A cold native build with LTO, then notarization by Apple on macOS.
     timeout-minutes: 180
+    env:
+      # Whether there is a certificate to sign and notarize with. A step's "if" cannot
+      # read secrets. An unset secret is an empty string, and Tauri would try to import
+      # an empty certificate, so the Apple variables are set only when all have a value.
+      APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_ID != '' && secrets.APPLE_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' }}
+      # macOS deployment target — sets minimum SDK floor; matches tauri.conf.json minimumSystemVersion
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      # Without this, whisper.cpp is compiled for the runner's own CPU and can crash on
+      # an older Mac. whisper-rs-sys hands GGML_* variables to CMake.
+      GGML_NATIVE: "OFF"
 
+    # No cargo cache: a tag cannot restore another tag's, so a new release never hit it.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -82,17 +152,6 @@ jobs:
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
           targets: ${{ matrix.rust_target }}
-
-      - name: Cache cargo
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            src-tauri/target
-          key: ${{ runner.os }}-${{ matrix.rust_target }}-cargo-clangrt2-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ matrix.rust_target }}-cargo-clangrt2-
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -114,63 +173,64 @@ jobs:
           CLANG_RT_DIR=$(xcrun clang -print-runtime-dir)
           echo "RUSTFLAGS=-C link-arg=-L${CLANG_RT_DIR} -C link-arg=-lclang_rt.osx" >> $GITHUB_ENV
 
-      - name: Build and release
-        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+      # Exactly one of the next two steps runs.
+      - name: Build and upload (macOS, Developer ID)
+        if: runner.os == 'macOS' && env.APPLE_SIGNING == 'true'
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # macOS deployment target — sets minimum SDK floor; matches tauri.conf.json minimumSystemVersion
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
           # Tauri updater artifact signing (all platforms)
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # macOS code signing + notarization (requires Apple Developer ID)
+          # macOS code signing + notarization. Tauri takes the identity from the certificate.
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
+          # The draft job made this release. The tag and releaseDraft are for the
+          # action's own lookup, which it does only without an id.
+          releaseId: ${{ needs.draft.outputs.release_id }}
           tagName: ${{ github.ref_name }}
-          releaseName: "WhisperDesk ${{ github.ref_name }}"
-          releaseBody: |
-            ## WhisperDesk ${{ github.ref_name }}
-
-            See [CHANGELOG](https://github.com/${{ github.repository }}/blob/master/CHANGELOG.md) for details.
-
-            ### Downloads
-            - **macOS Apple Silicon**: `WhisperDesk_*_aarch64.dmg`
-            - **macOS Intel**: `WhisperDesk_*_x64.dmg`
-            - **Windows**: `WhisperDesk_*_x64-setup.exe`
           releaseDraft: true
-          prerelease: false
+          # Nothing reads latest.json (the app asks the Cloudflare Worker), and the
+          # matrix jobs would overwrite each other's.
+          includeUpdaterJson: false
           args: ${{ matrix.args }}
 
-      # tauri-action v0 consumes .sig files for its internal updater JSON (Tauri v1
-      # behaviour). Re-sign the bundle here so the Tauri v2 Cloudflare worker can
-      # fetch the standalone signature.
-      - name: Upload updater signatures (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          TARGET="${{ matrix.rust_target }}"
-          shopt -s nullglob
-          signatures=(src-tauri/target/${TARGET}/release/bundle/macos/*.app.tar.gz.sig)
-          if [ "${#signatures[@]}" -eq 0 ]; then
-            echo "No signed macOS updater artifact was generated for ${TARGET}" >&2
-            exit 1
-          fi
-          for sig in "${signatures[@]}"; do
-            gh release upload "${{ github.ref_name }}" "$sig" --clobber
-          done
+      - name: Build and upload (Windows, or macOS signed ad-hoc)
+        if: runner.os != 'macOS' || env.APPLE_SIGNING != 'true'
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Tauri updater artifact signing (all platforms)
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # "-" is an ad-hoc signature, which needs no certificate. Windows ignores it.
+          APPLE_SIGNING_IDENTITY: "-"
+        with:
+          releaseId: ${{ needs.draft.outputs.release_id }}
+          tagName: ${{ github.ref_name }}
+          releaseDraft: true
+          includeUpdaterJson: false
+          args: ${{ matrix.args }}
+
+      # After the upload, but a failure here still keeps the draft from being published.
+      - name: Verify the macOS bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          signature=adhoc
+          if [[ "$APPLE_SIGNING" == "true" ]]; then signature=developer-id; fi
+          bash .github/scripts/verify-macos-bundle.sh "${{ matrix.rust_target }}" --signature "$signature" --check-updater-key
 
       - name: Sign and upload updater bundle (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          # tauri-action uploads the .exe but not its .sig. Re-sign the .exe and
-          # upload the .sig so the Cloudflare updater worker can serve it.
+          # The Cloudflare updater worker serves this .sig. tauri-action v0.6.2 uploads
+          # one too; this signs the .exe again and replaces it, as v1.0.2 was released.
           EXE=$(find src-tauri/target/release/bundle/nsis -name "*-setup.exe" 2>/dev/null | head -1)
           if [ -z "$EXE" ]; then
             echo "No Windows NSIS updater artifact was generated" >&2

@@ -96,7 +96,7 @@ Paste the link of a single video (a `youtube.com` watch or Shorts link, `youtu.b
 
 Running the one-line installer again replaces only `/Applications/WhisperDesk.app`; application data and downloaded models are preserved.
 
-v1.0.2 includes the signed updater archive required for in-app update checks. Re-run the one-line installer or install a newer DMG manually to move forward from previous releases.
+An in-app update needs a signed update file in the new release. v1.0.2 has one for Windows only, so on macOS re-run the one-line installer or install a newer DMG manually to move forward from previous releases. macOS may ask for permissions such as **Microphone** again after an update.
 
 WhisperDesk checks for updates when it starts, and **Settings → Updates** checks again and installs an available one, then restarts the app. Installation is refused while a recording is running, and both need the **Allow All** network policy.
 
