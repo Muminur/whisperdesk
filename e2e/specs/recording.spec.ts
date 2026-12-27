@@ -13,6 +13,7 @@ test("is ready to record from the default microphone", async ({ page }) => {
     "Built-in Microphone (Default)",
   ]);
   await expect(device).toHaveValue("");
+  await expect(main(page).getByText("Capture audio from microphone or system audio")).toBeVisible();
   for (const source of ["Microphone", "System", "Both"]) {
     await expect(button(page, source)).toBeEnabled();
   }
@@ -35,6 +36,10 @@ test("offers only the microphone where system audio cannot be captured", async (
   await expect(button(page, "Microphone")).toBeEnabled();
   await expect(button(page, "System")).toBeDisabled();
   await expect(button(page, "Both")).toBeDisabled();
+  await expect(main(page).getByText("Capture audio from your microphone")).toBeVisible();
+  await expect(main(page).getByText("Capture audio from microphone or system audio")).toHaveCount(
+    0
+  );
 });
 
 test("records, pauses, stops and transcribes the recording", async ({ page, tauri }) => {
